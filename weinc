@@ -1,0 +1,241 @@
+#!/usr/bin/env node
+/**
+ * weinc - command-line launcher for WeInc, the AI website builder.
+ *
+ * Commands:
+ *   weinc build "<idea>"   Start building a site from your idea (opens the builder)
+ *   weinc projects         List your projects (requires WEINC_API_KEY)
+ *   weinc open             Open your WeInc dashboard
+ *
+ * Homepage: https://we.inc
+ * No dependencies. Node 18+.
+ */
+
+'use strict';
+
+const { spawn } = require('child_process');
+
+const VERSION = '1.0.0';
+const APP_URL = process.env.WEINC_APP_URL || 'https://my.we.inc';
+const API_TIMEOUT_MS = 15000;
+
+const USAGE = `weinc ${VERSION} - build websites with AI from your terminal
+
+Usage:
+  weinc build "<idea>"   Start building a site from your idea
+  weinc projects         List your projects
+  weinc open             Open your WeInc dashboard
+  weinc --help           Show this help
+  weinc --version        Show version
+
+Options:
+  --print                (build/open) Print the URL instead of opening a browser
+
+Examples:
+  weinc build "a landing page for my coffee roastery"
+  weinc projects
+  weinc open
+
+Authentication:
+  'weinc projects' needs an API key. Create one in your WeInc account
+  settings at https://my.we.inc, then:
+
+    export WEINC_API_KEY="your-key-here"
+
+Learn more: https://we.inc`;
+
+function buildUrl(idea) {
+  return `${APP_URL}/build?utm_source=cli&prompt=${encodeURIComponent(idea)}`;
+}
+
+function dashboardUrl() {
+  return `${APP_URL}/projects?utm_source=cli`;
+}
+
+function openInBrowser(url) {
+  const platform = process.platform;
+  let cmd;
+  let args;
+  if (platform === 'darwin') {
+    cmd = 'open';
+    args = [url];
+  } else if (platform === 'win32') {
+    cmd = 'cmd';
+    args = ['/c', 'start', '', url];
+  } else {
+    cmd = 'xdg-open';
+    args = [url];
+  }
+  const child = spawn(cmd, args, { stdio: 'ignore', detached: true });
+  child.on('error', () => {
+    console.error('Could not open a browser automatically. Open this URL yourself:');
+    console.error(`  ${url}`);
+    process.exitCode = 1;
+  });
+  child.unref();
+}
+
+function launch(url, printOnly, label) {
+  if (printOnly) {
+    console.log(url);
+    return;
+  }
+  console.log(`${label}\n  ${url}`);
+  openInBrowser(url);
+}
+
+function missingKeyMessage() {
+  return [
+    'No API key found.',
+    '',
+    "To list your projects, weinc needs a WeInc API key. It only takes a minute:",
+    '',
+    '  1. Sign in at https://my.we.inc',
+    '  2. Create an API key in your account settings',
+    '  3. Run:  export WEINC_API_KEY="your-key-here"',
+    '',
+    'Then try `weinc projects` again.',
+  ].join('\n');
+}
+
+function normalizeProjects(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (payload && Array.isArray(payload.data)) return payload.data;
+  if (payload && Array.isArray(payload.projects)) return payload.projects;
+  return null;
+}
+
+function formatDate(value) {
+  if (!value) return '-';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value);
+  return d.toISOString().slice(0, 10);
+}
+
+function truncate(str, max) {
+  const s = String(str);
+  return s.length > max ? `${s.slice(0, max - 3)}...` : s;
+}
+
+function printTable(projects) {
+  if (projects.length === 0) {
+    console.log('No projects yet. Start one with:  weinc build "your idea"');
+    return;
+  }
+  const rows = projects.map((p) => ({
+    name: truncate(p.name || p.title || '(untitled)', 40),
+    id: String(p.id || p.project_id || '-'),
+    updated: formatDate(p.updated_at || p.updatedAt || p.created_at || p.createdAt),
+  }));
+  const header = { name: 'NAME', id: 'ID', updated: 'UPDATED' };
+  const all = [header, ...rows];
+  const width = (key) => Math.max(...all.map((r) => r[key].length));
+  const wName = width('name');
+  const wId = width('id');
+  const line = (r) => `${r.name.padEnd(wName)}  ${r.id.padEnd(wId)}  ${r.updated}`;
+  console.log(line(header));
+  for (const row of rows) console.log(line(row));
+  console.log(`\n${rows.length} project${rows.length === 1 ? '' : 's'}`);
+}
+
+async function listProjects() {
+  const key = process.env.WEINC_API_KEY;
+  if (!key || key.trim() === '') {
+    console.error(missingKeyMessage());
+    process.exitCode = 1;
+    return;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+  let response;
+  try {
+    response = await fetch(`${APP_URL}/api/v1/projects`, {
+      headers: {
+        Authorization: `Bearer ${key.trim()}`,
+        Accept: 'application/json',
+        'User-Agent': `weinc-cli/${VERSION}`,
+      },
+      signal: controller.signal,
+    });
+  } catch (err) {
+    const reason = err && err.name === 'AbortError' ? 'the request timed out' : 'the network request failed';
+    console.error(`Could not reach WeInc (${reason}). Check your connection and try again.`);
+    process.exitCode = 1;
+    return;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (response.status === 401 || response.status === 403) {
+    console.error('That API key was not accepted. Double-check WEINC_API_KEY, or create a new key at https://my.we.inc');
+    process.exitCode = 1;
+    return;
+  }
+  if (!response.ok) {
+    console.error(`WeInc returned an unexpected response (HTTP ${response.status}). Please try again in a minute.`);
+    process.exitCode = 1;
+    return;
+  }
+
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    console.error('WeInc returned a response weinc could not read. Please try again in a minute.');
+    process.exitCode = 1;
+    return;
+  }
+
+  const projects = normalizeProjects(payload);
+  if (!projects) {
+    console.error('WeInc returned a response weinc could not read. Please try again in a minute.');
+    process.exitCode = 1;
+    return;
+  }
+  printTable(projects);
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  const printOnly = argv.includes('--print');
+  const args = argv.filter((a) => a !== '--print');
+  const command = args[0];
+
+  if (!command || command === '--help' || command === '-h' || command === 'help') {
+    console.log(USAGE);
+    return;
+  }
+  if (command === '--version' || command === '-v' || command === 'version') {
+    console.log(VERSION);
+    return;
+  }
+
+  switch (command) {
+    case 'build': {
+      const idea = args.slice(1).join(' ').trim();
+      if (!idea) {
+        console.error('Tell weinc what to build, for example:\n  weinc build "a landing page for my coffee roastery"');
+        process.exitCode = 1;
+        return;
+      }
+      launch(buildUrl(idea), printOnly, 'Opening the WeInc builder with your idea...');
+      return;
+    }
+    case 'projects':
+      await listProjects();
+      return;
+    case 'open':
+      launch(dashboardUrl(), printOnly, 'Opening your WeInc dashboard...');
+      return;
+    default:
+      console.error(`Unknown command: ${command}\n`);
+      console.error(USAGE);
+      process.exitCode = 1;
+  }
+}
+
+main().catch((err) => {
+  console.error(`Something went wrong: ${err && err.message ? err.message : err}`);
+  process.exitCode = 1;
+});
