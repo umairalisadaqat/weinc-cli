@@ -11,6 +11,7 @@ With [Homebrew](https://brew.sh):
 
 ```bash
 brew tap umairalisadaqat/weinc
+brew trust umairalisadaqat/weinc
 brew install weinc
 ```
 
